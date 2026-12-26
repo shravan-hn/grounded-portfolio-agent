@@ -1,8 +1,9 @@
 """What the agent says when it can't answer, so visitors are never misled.
 
-Three outcomes besides a normal answer:
+Four outcomes besides a normal answer:
+- chat:        small talk or an introduction. Reply naturally.
 - off_topic:   not about Shravan at all ("write me a poem"). Say what the agent is for.
-- not_covered: about Shravan, but the verified facts don't say ("notice period?").
+- not_covered: about Shravan, but the verified facts don't say ("salary?").
                Say so plainly and offer to email him the question.
 - blocked:     stopped by the guardrail (see guardrails.py).
 
@@ -18,9 +19,12 @@ ANSWERED = "answered"
 NOT_COVERED = "not_covered"
 OFF_TOPIC = "off_topic"
 BLOCKED = "blocked"
+CHAT = "chat"
 
-# The model replies with exactly this when the evidence does not answer the question.
+# The model starts its reply with one of these when it is not a plain answer from the facts.
 NO_ANSWER = "NO_ANSWER"
+_LABEL = re.compile(r"^\W*(CHAT|NO_ANSWER|OFF_TOPIC)\b[\s:.*]*")
+_LABELS = {"CHAT": CHAT, NO_ANSWER: NOT_COVERED, "OFF_TOPIC": OFF_TOPIC}
 
 NOT_COVERED_MESSAGE = (
     "I don't have verified information about that, so I won't guess. "
@@ -48,6 +52,9 @@ _UNCOVERED_PHRASE = re.compile(
 )
 
 
+_CONDITIONAL = re.compile(r"\s*(when|if|whenever)\b", re.IGNORECASE)
+
+
 def is_about_shravan(question: str) -> bool:
     return bool(_ABOUT_SHRAVAN.search(question))
 
@@ -59,11 +66,20 @@ def no_answer(question: str) -> tuple[str, str]:
     return OFF_TOPIC, OFF_TOPIC_MESSAGE
 
 
-def is_no_answer(answer: str) -> bool:
-    """True when the model returned the sentinel instead of an answer."""
-    return answer.strip().strip(".").upper() == NO_ANSWER
+def read_label(answer: str) -> tuple[str | None, str]:
+    """(outcome, text without the label). The outcome is None for a plain answer."""
+    answer = re.sub(r"^\s*(?:A|Answer)\s*[.:]\s+", "", answer)  # the model sometimes opens with "A."
+    match = _LABEL.match(answer)
+    if not match:
+        return None, answer
+    return _LABELS[match.group(1)], answer[match.end():].strip()
 
 
 def admits_gap(answer: str) -> bool:
-    """True when an answer says part of the question isn't covered by the facts."""
-    return bool(_UNCOVERED_PHRASE.search(answer))
+    """True when an answer says part of the question isn't covered by the facts.
+
+    "When the facts do not cover a question, it says so" describes how the agent works;
+    it is not a gap in this answer, so sentences opening with a condition are skipped.
+    """
+    sentences = re.split(r"(?<=[.!?])\s+", answer)
+    return any(_UNCOVERED_PHRASE.search(s) for s in sentences if not _CONDITIONAL.match(s))

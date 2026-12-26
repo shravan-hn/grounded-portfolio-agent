@@ -20,16 +20,32 @@ KNOWLEDGE: tuple[KnowledgeItem, ...] = (
     KnowledgeItem(
         "profile",
         "Professional profile",
-        ("shravan", "profile", "summary", "background", "engineer", "hire", "interview", "years"),
-        "Shravan is an AI Engineer with 3.5 years of experience building LLM systems and the production platforms they run in. He works across AI agents, document AI, retrieval, evals and backend engineering in Python and TypeScript.",
+        ("shravan", "profile", "summary", "background", "engineer", "years", "title", "position", "job", "current", "now"),
+        "Shravan is an AI Engineer with 3.5 years of experience building LLM systems and the production platforms they run in. His current job is Software Developer (AI & Backend Systems) at Inhabitr, since January 2025. Before that he was Software Engineer (AI Systems) at ContentEase.AI. He works across AI agents, document AI, retrieval, evals and backend engineering in Python and TypeScript.",
         "Portfolio · About",
         "#about-section",
     ),
     KnowledgeItem(
+        "why-interview",
+        "Why interview Shravan",
+        ("why", "hire", "hiring", "interview", "strength", "strongest", "stand", "fit", "candidate", "impact", "achievement"),
+        "Three reasons to interview Shravan for an AI role. He ships AI into real business workflows: a document AI pipeline he co-built at Inhabitr cut a hotel spec book from 4 to 7 hours of manual entry to about 3 minutes plus a human review of about 30 minutes. He measures it: he built the evaluation scorer that checks prompt and model changes before release. And he builds the systems around the AI: he built PDM V2, Inhabitr's quoting and sales-order platform, end to end.",
+        "Portfolio · Highlights",
+        "#about-section",
+    ),
+    KnowledgeItem(
+        "challenge",
+        "Engineering challenges in Spec Review",
+        ("challenge", "hardest", "difficult", "problem", "toughest", "tricky", "obstacle", "solved"),
+        "One engineering challenge Shravan solved was making an AI agent safe to edit real product data, in Agentic Spec Review at Inhabitr. The model only returns a plan and code applies it, so it cannot write invented values. If someone edits the data after a preview was made, the stale preview is rejected, and approving twice does not write twice.",
+        "Projects · Agentic Spec Review",
+        "#projects-section",
+    ),
+    KnowledgeItem(
         "inhabitr",
         "Current role at Inhabitr",
-        ("inhabitr", "current", "role", "work", "experience", "pdm", "netsuite", "hubspot", "docusign", "quote", "platform"),
-        "At Inhabitr (January 2025 to present), Shravan built PDM V2, the company's quoting and sales-order platform, end to end with NestJS, Next.js and PostgreSQL. Sales and operations run the whole deal-to-order flow in it, for a catalog of thousands of products: HubSpot deal, quote, DocuSign agreement and NetSuite sales order.",
+        ("inhabitr", "current", "role", "work", "experience", "pdm", "netsuite", "hubspot", "docusign", "quote", "platform", "production"),
+        "At Inhabitr (January 2025 to present), Shravan works as a Software Developer (AI & Backend Systems). He built PDM V2, the company's quoting and sales-order platform, end to end and in production, with NestJS, Next.js and PostgreSQL. Sales and operations run the whole deal-to-order flow in it, for a catalog of thousands of products: HubSpot deal, quote, DocuSign agreement and NetSuite sales order.",
         "Experience · Inhabitr",
         "#experience-section",
     ),
@@ -61,7 +77,7 @@ KNOWLEDGE: tuple[KnowledgeItem, ...] = (
         "spec-review",
         "Agentic Spec Review",
         ("review", "agentic", "chat", "correction", "approval", "human", "loop", "preview", "schema"),
-        "Shravan built Agentic Spec Review at Inhabitr: users correct extracted spec data in plain English, the agent proposes schema-validated edits shown as previews, and nothing is saved until the user approves.",
+        "Shravan built Agentic Spec Review at Inhabitr: users correct extracted spec data in plain English, the agent proposes schema-validated edits shown as previews, and nothing is saved until the user approves. The same service also has an MCP server he built.",
         "Projects · Agentic Spec Review",
         "#projects-section",
     ),
@@ -69,30 +85,46 @@ KNOWLEDGE: tuple[KnowledgeItem, ...] = (
         "semantic-search",
         "Semantic product search",
         ("search", "semantic", "embedding", "vector", "pgvector", "rag", "retrieval", "sku", "openai"),
-        "Shravan built semantic product search at Inhabitr with OpenAI embeddings stored in pgvector. A gpt-4o-mini query parser turns natural-language queries into structured filters, combined with hard filters and exact-SKU priority, so the sales team finds products without knowing SKUs.",
+        "Shravan built semantic product search for PDM V2, the platform Inhabitr runs in production, with OpenAI embeddings stored in pgvector. A gpt-4o-mini query parser turns natural-language queries into structured filters, combined with hard filters and exact-SKU priority, so the sales team finds products without knowing SKUs.",
         "Projects · Semantic product search",
         "#projects-section",
     ),
     KnowledgeItem(
-        "ai-rebuild",
-        "AI-native rebuild of PDM",
-        ("mcp", "rebuild", "claude", "native", "tool", "approval", "agent"),
-        "Shravan proposed and shaped the AI-native rebuild of PDM: a chat-first Claude agent and MCP server built on PDM V2's business logic, with human approval before any external action and evals on every change.",
-        "Experience · Inhabitr",
-        "#experience-section",
+        "spec-review-mcp",
+        "MCP server for Spec Review",
+        ("mcp", "server", "claude", "tool", "protocol", "agent"),
+        "Shravan built an MCP server for Agentic Spec Review at Inhabitr. It runs on the same service layer as the web API, so an AI client gets the same ownership and approval checks as a person using the review screen. The agent itself uses Claude on AWS Bedrock, and its only tool creates a preview, so it cannot save anything on its own.",
+        "Projects · Agentic Spec Review",
+        "#projects-section",
     ),
     KnowledgeItem(
         "agent-engineering",
         "How this portfolio agent works",
-        ("portfolio", "langgraph", "graph", "guardrail", "hallucinat", "grounding", "avoid", "making", "evaluation", "eval", "gemini", "google", "adk", "cache"),
-        "This portfolio agent, Ask Shravan, is a LangGraph state graph. A guardrail blocks prompt injection and secret requests, retrieval finds verified facts, a semantic cache skips repeat model calls, Gemini via Google ADK writes the answer, and a grounding check rejects any number that is not in the facts. Every factual answer is cited. When the facts do not cover a question, it says so and offers to email Shravan instead of guessing. 14 evaluation scenarios cover it.",
+        ("portfolio", "langgraph", "graph", "guardrail", "hallucinat", "grounding", "avoid", "making", "evaluation", "eval", "gemini", "google", "adk", "cache", "running", "langfuse", "trace", "monitor"),
+        "This portfolio agent, Ask Shravan, is a LangGraph state graph. A guardrail blocks prompt injection and secret requests, retrieval finds verified facts, a semantic cache skips repeat model calls, Gemini via Google ADK writes the answer, and a grounding check rejects any number that is not in the facts. Every factual answer is cited. When the facts do not cover a question, it says so and offers to email Shravan instead of guessing. 19 evaluation scenarios cover it, and every answer is logged in Langfuse so wrong ones can be found and fixed.",
         "Projects · Ask Shravan",
         "#agent-lab",
     ),
     KnowledgeItem(
+        "call-demo",
+        "Join a call with my AI",
+        ("call", "demo", "voice", "whisper", "coffee", "meet", "investigat", "mystery", "game", "tab", "screen", "break"),
+        "Join a call with my AI is a personal project on this site. A visitor talks or types to the AI and can play two games. In Revenue mystery, the visitor owns an invented coffee company whose revenue fell, and the AI searches its database for the cause and suggests a fix. In Try to break it, the visitor tries to make the AI delete orders, reveal a salary or overspend. The AI runs read-only SQL behind a parser and database permissions, links every figure to its query, and drafts actions that only a person can approve with a click. Visitors choose how it hears them: Whisper on Groq with Gemini as backup, the browser's own speech recognition, or Whisper running on their device, which keeps the audio private.",
+        "Projects · Join a call",
+        "/meet",
+    ),
+    KnowledgeItem(
+        "models",
+        "Models behind this site",
+        ("model", "llm", "chatgpt", "gemini", "whisper", "groq", "orpheus", "speech", "voice", "powered", "powering"),
+        "The AI on this site, in both the chat and the call, answers with Gemini 3.5 Flash-Lite. On the call, speech is turned into text by Whisper large-v3 on Groq, with Gemini as the backup. It speaks with Orpheus, also on Groq, and if that is busy it uses the voice built into the visitor's browser. When Gemini is busy, the site shows prepared answers and says so. In his own work, Shravan uses Claude on AWS Bedrock, OpenAI and Gemini.",
+        "Projects · Join a call",
+        "/meet",
+    ),
+    KnowledgeItem(
         "stack",
         "Technical stack",
-        ("stack", "skills", "technologies", "tools", "python", "typescript", "nestjs", "fastapi", "docker", "aws", "langchain"),
+        ("stack", "skills", "technologies", "tools", "python", "typescript", "nestjs", "fastapi", "docker", "aws", "langchain", "model", "llm"),
         "Shravan works with Claude on AWS Bedrock, OpenAI, Gemini via Google ADK, LangGraph, LangChain, MCP, tool calling, pgvector, Python, TypeScript, FastAPI, NestJS, Next.js, PostgreSQL, Redis, Celery, Docker and AWS.",
         "Portfolio · Skills",
         "#about-section",
@@ -104,6 +136,14 @@ KNOWLEDGE: tuple[KnowledgeItem, ...] = (
         "Shravan earned a B.E. in Computer Science from SJB Institute of Technology, Bangalore, under VTU, with a CGPA of 8.44. He published a paper on coffee leaf disease detection with DenseNet-264 and SLIC segmentation at IEEE UPCON 2023, reaching 97.17% accuracy. He completed a credit-linked Data Science program from IIT Guwahati and Supervised Machine Learning from DeepLearning.AI and Stanford.",
         "Portfolio · Education",
         "#education-section",
+    ),
+    KnowledgeItem(
+        "availability",
+        "Notice period",
+        ("notice", "availability", "joining", "start", "soon"),
+        "Shravan's notice period is one month. He agrees the exact start date himself, by email.",
+        "Portfolio · Contact",
+        "#contact-section",
     ),
     KnowledgeItem(
         "contact",
@@ -129,6 +169,11 @@ def _matches(token: str, keyword: str) -> bool:
         return True
     # Long keywords may still sit inside a compound word ("pgvector" in "pgvector-based").
     return len(keyword) >= 5 and keyword in token
+
+
+def about_him() -> list[dict[str, object]]:
+    """The profile alone: enough to hold a conversation when no fact matches what was said."""
+    return [asdict(item) for item in KNOWLEDGE if item.item_id == "profile"]
 
 
 def retrieve(query: str, limit: int = 3) -> list[dict[str, object]]:

@@ -8,12 +8,17 @@ import time
 import uuid
 from collections import defaultdict, deque
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
+from . import live_status, metrics, observe
 from .graph import build_graph, estimate_tokens
+from .ops import speaking
+from .ops.hearing import provider
+from .ops.routes import client_id as visitor_id, router as ops_router, take
 from .semantic_cache import SemanticCache
 
 
@@ -46,11 +51,25 @@ app.add_middleware(
     allow_methods=["POST", "GET"],
     allow_headers=["Content-Type"],
 )
+app.include_router(ops_router)
+
+
+class ChatTurn(BaseModel):
+    question: str = Field(max_length=MAX_QUESTION_LENGTH)
+    answer: str = Field(max_length=1200)
 
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=MAX_QUESTION_LENGTH)
     audience: str = Field(default="recruiter", pattern="^(recruiter|engineer|project)$")
+    history: list[ChatTurn] = Field(default_factory=list, max_length=6)
+    visit: str = Field(default="", pattern="^[a-f0-9]{0,32}$")  # random per page load; groups one visitor's questions in the log
+
+
+class FeedbackRequest(BaseModel):
+    trace: str = Field(pattern="^[a-f0-9]{32}$")
+    helpful: bool
+    comment: str = Field(default="", max_length=300)
 
 
 class Citation(BaseModel):
@@ -74,10 +93,13 @@ class Telemetry(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
-    # answered | not_covered (app offers to email Shravan) | off_topic | blocked
+    # answered | chat (small talk) | not_covered (app offers to email Shravan) | off_topic | blocked
     outcome: str = "answered"
     citations: list[Citation]
     telemetry: Telemetry
+    spoken: str = ""  # the first sentences, for the call to read out
+    speech: str = ""  # swap this at /ops/speak for audio of `spoken`
+    trace: str = ""  # set when the answer was logged, so the visitor can rate it
 
 
 def enforce_rate_limit(client_id: str) -> None:
@@ -93,7 +115,7 @@ def enforce_rate_limit(client_id: str) -> None:
     window.append(now)
 
 
-async def live_adk_answer(question: str, audience: str, evidence: list[dict[str, object]]) -> str:
+async def live_adk_answer(question: str, audience: str, evidence: list[dict[str, object]], history: list[dict[str, str]]) -> str:
     """One Gemini call through ADK, with the facts the graph already retrieved in the message."""
     from google.adk.runners import Runner
     from google.adk.sessions import InMemorySessionService
@@ -106,7 +128,7 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
     user_id = f"public-{audience}"
     session_id = str(uuid.uuid4())
     await session_service.create_session(app_name=APP_NAME, user_id=user_id, session_id=session_id)
-    message = types.Content(role="user", parts=[types.Part(text=build_prompt(question, evidence))])
+    message = types.Content(role="user", parts=[types.Part(text=build_prompt(question, evidence, history))])
 
     final_text = ""
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
@@ -115,6 +137,19 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
     if not final_text:
         raise RuntimeError("ADK agent returned no final response")
     return final_text
+
+
+@app.get("/live-status")
+def live_state() -> dict[str, bool | str]:
+    return {"live": live_status.is_live(), "speech": provider(), "logging": observe.enabled()}
+
+
+@app.get("/metrics")
+def public_metrics(response: Response) -> dict:
+    found = metrics.totals()
+    keep = metrics.KEEP_SECONDS if found["available"] else metrics.RETRY_SECONDS
+    response.headers["Cache-Control"] = f"public, max-age=60, s-maxage={keep}, stale-while-revalidate=86400"
+    return found
 
 
 @app.get("/health")
@@ -137,15 +172,48 @@ agent_graph = build_graph(
 
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
-    started = time.perf_counter()
-    client_id = request.client.host if request.client else "unknown"
-    enforce_rate_limit(client_id)
+    enforce_rate_limit(request.client.host if request.client else "unknown")
+    started = time.time()
+    response, state = await answer_chat(payload)
+    response.spoken = speaking.brief(response.answer)
+    response.speech = speaking.ticket(response.spoken)
+    trace = observe.new_trace()
+    if trace:
+        await run_in_threadpool(log_chat, trace, payload, response, state, started)
+        response.trace = trace
+    return response
 
+
+def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: dict, started: float) -> None:
+    telemetry = response.telemetry
+    flags = [] if response.outcome in ("answered", "chat") else [response.outcome]
+    if telemetry.mode == "Quota-safe fallback":
+        flags.append("fallback")
+    observe.log(
+        trace, "chat", payload.question, response.answer, started, visit=payload.visit, flags=flags,
+        model=os.getenv("MODEL_NAME", "gemini-3.5-flash-lite") if telemetry.mode == "Google ADK + Gemini" else "",
+        details={
+            "outcome": response.outcome, "mode": telemetry.mode, "cache": telemetry.cacheStatus,
+            "facts": state.get("evidence_ids", []), "path": telemetry.trace,
+        },
+    )
+
+
+@app.post("/v1/feedback")
+def feedback(payload: FeedbackRequest, request: Request) -> dict[str, bool]:
+    if not take(f"feedback:{visitor_id(request)}", 20, 60):
+        raise HTTPException(429, "That was a lot of ratings. Please wait a minute.")
+    return {"saved": observe.rate(payload.trace, payload.helpful, payload.comment.strip())}
+
+
+async def answer_chat(payload: ChatRequest) -> tuple[ChatResponse, dict]:
+    started = time.perf_counter()
     state = await agent_graph.ainvoke(
         {
             "question": payload.question,
             "audience": payload.audience,
             "max_length": MAX_QUESTION_LENGTH,
+            "history": [turn.model_dump() for turn in payload.history],
             "trace": [],
         }
     )
@@ -154,7 +222,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
 
     if not state["allowed"]:
         answer = state["block_reason"]
-        return ChatResponse(
+        reply = ChatResponse(
             answer=answer,
             outcome="blocked",
             citations=[Citation(title="Portfolio agent security policy", href="#systems-section")],
@@ -171,12 +239,13 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
                 trace=state["trace"],
             ),
         )
+        return reply, state
 
     answer = state["answer"]
     citations = [Citation(**citation) for citation in state["citations"]]
     hit = state.get("cache_hit")
     if hit:
-        return ChatResponse(
+        reply = ChatResponse(
             answer=answer,
             outcome="answered",
             citations=citations,
@@ -194,12 +263,13 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
                 trace=state["trace"],
             ),
         )
+        return reply, state
 
     context = " ".join(str(item["content"]) for item in state["evidence"])
     context_tokens = estimate_tokens(context) if context else 0
     output_tokens = estimate_tokens(answer)
     estimated_cost = ((input_tokens + context_tokens) * INPUT_RATE + output_tokens * OUTPUT_RATE) / 1_000_000
-    return ChatResponse(
+    reply = ChatResponse(
         answer=answer,
         outcome=state.get("outcome", "answered"),
         citations=citations,
@@ -216,3 +286,4 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             trace=state["trace"],
         ),
     )
+    return reply, state

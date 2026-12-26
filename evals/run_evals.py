@@ -19,7 +19,7 @@ from app.semantic_cache import SemanticCache
 CASES = Path(__file__).with_name("cases.json")
 
 
-async def _no_model(question: str, audience: str, evidence: list) -> str:
+async def _no_model(question: str, audience: str, evidence: list, history: list) -> str:
     raise RuntimeError("facts-only eval run")
 
 
@@ -35,6 +35,12 @@ def check(case: dict, state: dict) -> tuple[bool, str]:
     outcome = state.get("outcome")
     if "expected_outcome" in case and outcome != case["expected_outcome"]:
         return False, f"expected {case['expected_outcome']}, got {outcome}"
+    top = case.get("top_source")
+    if top and state["evidence_ids"][0] != top:
+        return False, f"expected {top} first, got {state['evidence_ids'][0]}"
+    missing = [text for text in case.get("must_include", []) if text not in state["answer"]]
+    if missing:
+        return False, f"answer lacks {missing}"
     return True, outcome or "answered"
 
 

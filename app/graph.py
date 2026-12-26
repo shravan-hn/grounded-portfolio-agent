@@ -25,16 +25,20 @@ from typing import Annotated, Any, Awaitable, Callable, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from . import live_status
 from .guardrails import check_question
-from .knowledge import retrieve
-from .scope import ANSWERED, BLOCKED, NOT_COVERED_MESSAGE, OFF_TOPIC_MESSAGE, admits_gap, is_no_answer, no_answer
+from .knowledge import about_him, retrieve
+from .scope import ANSWERED, BLOCKED, NOT_COVERED, admits_gap, no_answer, read_label
 from .semantic_cache import CacheHit, SemanticCache
 
 
 logger = logging.getLogger("ask_shravan")
 
-# (question, audience, evidence) -> answer. One model call; the facts arrive with the question.
-LiveAnswer = Callable[[str, str, list[dict[str, Any]]], Awaitable[str]]
+# (question, audience, evidence, history) -> answer. One model call; the facts arrive with the question.
+LiveAnswer = Callable[[str, str, list[dict[str, Any]], list[dict[str, str]]], Awaitable[str]]
+
+# "Tell me more", "why that one?": only make sense with the turn before.
+_FOLLOW_UP = re.compile(r"\b(that|it|its|this|those|them|there|more|else|why|example|elaborate|explain|go on|continue|yes|no|sure)\b", re.IGNORECASE)
 
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
 
@@ -43,6 +47,8 @@ class AgentState(TypedDict, total=False):
     question: str
     audience: str
     max_length: int
+    history: list[dict[str, str]]
+    conversational: bool  # the reply is not an answer drawn from the facts, so it cites nothing
     allowed: bool
     block_reason: str | None
     evidence: list[dict[str, Any]]
@@ -100,7 +106,17 @@ def ungrounded_numbers(answer: str, evidence: list[dict[str, Any]], question: st
     allowed = set(_numbers(question))
     for item in evidence:
         allowed.update(_numbers(str(item["content"])))
-    return [number for number in _numbers(answer) if number not in allowed]
+    # "That one" and "one of" are not claims.
+    return [number for number in _numbers(re.sub(r"\bone\b", "", answer, flags=re.IGNORECASE)) if number not in allowed]
+
+
+_SOLO = re.compile(r"\b(?:independently|single-handedly|solely)\s+", re.IGNORECASE)
+
+
+def drop_solo_claims(answer: str, evidence: list[dict[str, Any]]) -> str:
+    """Remove "independently" and similar unless the facts say it. Shared work must not read as solo work."""
+    facts = " ".join(str(item["content"]) for item in evidence).lower()
+    return _SOLO.sub(lambda match: match.group(0) if match.group(0).strip().lower() in facts else "", answer)
 
 
 def build_graph(
@@ -125,7 +141,10 @@ def build_graph(
         }
 
     def retrieve_evidence(state: AgentState) -> AgentState:
-        evidence = retrieve(state["question"])
+        question, history = state["question"], state.get("history") or []
+        evidence = retrieve(question)
+        if history and _FOLLOW_UP.search(question) and all(item["item_id"] == "profile" for item in evidence):
+            evidence = retrieve(" ".join([question, *(turn["question"] for turn in history[-2:])]))
         return {
             "evidence": evidence,
             "evidence_ids": [str(item["item_id"]) for item in evidence],
@@ -133,7 +152,7 @@ def build_graph(
         }
 
     def cache_lookup(state: AgentState) -> AgentState:
-        if not (cache_enabled and state["evidence_ids"]):
+        if not (cache_enabled and state["evidence_ids"]) or (state.get("history") and _FOLLOW_UP.search(state["question"])):
             return {"cache_hit": None}
         hit = cache.get(state["question"], state["audience"], state["evidence_ids"])
         if hit:
@@ -147,11 +166,12 @@ def build_graph(
         return {"cache_hit": None, "trace": ["Semantic cache miss"]}
 
     def out_of_scope(state: AgentState) -> AgentState:
-        # No verified facts match, so don't spend a model call: say so plainly.
+        # No verified facts match and there is no model to talk with, so say so plainly.
         outcome, message = no_answer(state["question"])
         return {
             "answer": message,
             "outcome": outcome,
+            "conversational": True,
             "citations": [],
             "mode": "Scope check",
             "trace": ["Found no verified facts", "Skipped the model call", "Said so instead of guessing"],
@@ -167,25 +187,37 @@ def build_graph(
                 "trace": ["Composed deterministic cited response"],
             }
         try:
-            answer = clean_answer(await live_answer(state["question"], state["audience"], evidence))
-            if is_no_answer(answer):
-                outcome, message = no_answer(state["question"])
+            facts = evidence or about_him()
+            raw = await live_answer(state["question"], state["audience"], facts, (state.get("history") or [])[-3:])
+            live_status.worked()
+            outcome, answer = read_label(drop_solo_claims(clean_answer(raw), facts))
+            if outcome:
+                if not answer or ungrounded_numbers(answer, facts, state["question"]):
+                    outcome, answer = no_answer(state["question"])
                 return {
-                    "answer": message,
+                    "answer": answer,
                     "outcome": outcome,
+                    "conversational": True,
                     "mode": "Google ADK + Gemini",
-                    "trace": ["Called Gemini once with the facts", "Model found no answer in the facts"],
+                    "trace": ["Called Gemini once with the facts", f"Replied without an answer from the facts ({outcome})"],
                 }
+            if not evidence:
+                state_facts = {"evidence": facts, "evidence_ids": [str(item["item_id"]) for item in facts]}
+                return {**state_facts, "answer": answer, "outcome": NOT_COVERED if admits_gap(answer) else ANSWERED, "mode": "Google ADK + Gemini", "trace": ["Called Gemini once with the profile"]}
             if admits_gap(answer):
                 return {
                     "answer": answer,
-                    "outcome": no_answer(state["question"])[0],
+                    "outcome": NOT_COVERED,
                     "mode": "Google ADK + Gemini",
                     "trace": ["Called Gemini once with the facts", "Answer notes a gap in the facts"],
                 }
             return {"answer": answer, "outcome": ANSWERED, "mode": "Google ADK + Gemini", "trace": ["Called Gemini once with the facts"]}
         except Exception as error:  # quota, network, missing credentials
+            live_status.failed(error)
             logger.warning("Live agent unavailable; using grounded fallback: %s", type(error).__name__)
+            if not evidence:
+                outcome, message = no_answer(state["question"])
+                return {"answer": message, "outcome": outcome, "conversational": True, "mode": "Quota-safe fallback", "trace": ["Live model unavailable", "Said so instead of guessing"]}
             return {
                 "answer": deterministic_answer(evidence),
                 "outcome": ANSWERED,
@@ -194,6 +226,8 @@ def build_graph(
             }
 
     def verify_grounding(state: AgentState) -> AgentState:
+        if state.get("conversational"):
+            return {"trace": ["Grounding check passed"]}
         bad = ungrounded_numbers(state["answer"], state["evidence"], state["question"])
         if not bad:
             return {"trace": ["Grounding check passed"]}
@@ -206,12 +240,12 @@ def build_graph(
 
     def cite_and_cache(state: AgentState) -> AgentState:
         evidence = state["evidence"]
-        # A scope message isn't drawn from the facts, so it cites nothing.
-        if state["answer"] in (NOT_COVERED_MESSAGE, OFF_TOPIC_MESSAGE):
+        if state.get("conversational"):
             return {"citations": []}
         citations = [{"title": str(item["source"]), "href": str(item["href"])} for item in evidence]
-        # Only full answers are cached, so a cache hit is always a real answer.
-        if cache_enabled and state["evidence_ids"] and state.get("outcome") == ANSWERED:
+        # Only full answers are cached, so a cache hit is always a real answer. Nothing said mid-conversation is
+        # cached either: it may hold a name or detail from this visitor, which the next one must not see.
+        if cache_enabled and state["evidence_ids"] and state.get("outcome") == ANSWERED and not state.get("history"):
             context = " ".join(str(item["content"]) for item in evidence)
             cache.put(
                 question=state["question"],
@@ -227,7 +261,7 @@ def build_graph(
         return "retrieve" if state["allowed"] else END
 
     def after_retrieve(state: AgentState) -> Literal["cache_lookup", "out_of_scope"]:
-        return "cache_lookup" if state["evidence"] else "out_of_scope"
+        return "cache_lookup" if state["evidence"] or live_enabled else "out_of_scope"
 
     def after_cache(state: AgentState) -> Literal["generate", "__end__"]:
         return END if state.get("cache_hit") else "generate"
