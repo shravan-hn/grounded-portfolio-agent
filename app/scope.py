@@ -1,6 +1,7 @@
 """What the agent says when it can't answer, so visitors are never misled.
 
-Four outcomes besides a normal answer:
+Outcomes besides a normal answer:
+- action:      the assistant opened something for the visitor (see act.py).
 - chat:        small talk or an introduction. Reply naturally.
 - off_topic:   not about Shravan at all ("write me a poem"). Say what the agent is for.
 - not_covered: about Shravan, but the verified facts don't say ("salary?").
@@ -20,6 +21,7 @@ NOT_COVERED = "not_covered"
 OFF_TOPIC = "off_topic"
 BLOCKED = "blocked"
 CHAT = "chat"
+ACTION = "action"
 
 # The model starts its reply with one of these when it is not a plain answer from the facts.
 NO_ANSWER = "NO_ANSWER"

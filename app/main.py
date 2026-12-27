@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from . import live_status, metrics, observe
+from .act import Decision, decide
 from .graph import build_graph, estimate_tokens
 from .ops import speaking
 from .ops.hearing import provider
@@ -93,8 +94,9 @@ class Telemetry(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
-    # answered | chat (small talk) | not_covered (app offers to email Shravan) | off_topic | blocked
+    # answered | chat (small talk) | action (opened something) | not_covered (app offers to email Shravan) | off_topic | blocked
     outcome: str = "answered"
+    actions: list[dict[str, str]] = Field(default_factory=list)
     citations: list[Citation]
     telemetry: Telemetry
     spoken: str = ""  # the first sentences, for the call to read out
@@ -115,7 +117,7 @@ def enforce_rate_limit(client_id: str) -> None:
     window.append(now)
 
 
-async def live_adk_answer(question: str, audience: str, evidence: list[dict[str, object]], history: list[dict[str, str]]) -> str:
+async def live_adk_answer(question: str, audience: str, evidence: list[dict[str, object]], history: list[dict[str, str]]) -> str | Decision:
     """One Gemini call through ADK, with the facts the graph already retrieved in the message."""
     from google.adk.runners import Runner
     from google.adk.sessions import InMemorySessionService
@@ -131,9 +133,14 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
     message = types.Content(role="user", parts=[types.Part(text=build_prompt(question, evidence, history))])
 
     final_text = ""
+    calls: list[tuple[str, dict]] = []
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
+        calls += [(call.name, dict(call.args or {})) for call in event.get_function_calls()]
         if event.is_final_response() and event.content and event.content.parts:
             final_text = "".join(part.text or "" for part in event.content.parts)
+    decision = decide(calls, final_text)
+    if decision:
+        return decision
     if not final_text:
         raise RuntimeError("ADK agent returned no final response")
     return final_text
@@ -186,7 +193,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
 
 def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: dict, started: float) -> None:
     telemetry = response.telemetry
-    flags = [] if response.outcome in ("answered", "chat") else [response.outcome]
+    flags = [] if response.outcome in ("answered", "chat", "action") else [response.outcome]
     if telemetry.mode == "Quota-safe fallback":
         flags.append("fallback")
     observe.log(
@@ -194,7 +201,8 @@ def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: di
         model=os.getenv("MODEL_NAME", "gemini-3.5-flash-lite") if telemetry.mode == "Google ADK + Gemini" else "",
         details={
             "outcome": response.outcome, "mode": telemetry.mode, "cache": telemetry.cacheStatus,
-            "facts": state.get("evidence_ids", []), "path": telemetry.trace,
+            "facts": state.get("evidence_ids", []),
+            "actions": [action["type"] for action in response.actions], "path": telemetry.trace,
         },
     )
 
@@ -272,6 +280,7 @@ async def answer_chat(payload: ChatRequest) -> tuple[ChatResponse, dict]:
     reply = ChatResponse(
         answer=answer,
         outcome=state.get("outcome", "answered"),
+        actions=state.get("actions", []),
         citations=citations,
         telemetry=Telemetry(
             mode=state["mode"],

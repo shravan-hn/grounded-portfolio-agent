@@ -9,7 +9,7 @@
               generate -> verify_grounding -> cite_and_cache -> END
 
 `outcome` tells the app what kind of reply it got (see scope.py): answered, not_covered
-(offer to email Shravan), off_topic or blocked.
+(offer to email Shravan), action (it opened something for the visitor), off_topic or blocked.
 
 Each node reads the shared state and returns only the keys it changes. `trace` is
 an append-only list (operator.add reducer), so every node adds a step and the API
@@ -26,16 +26,17 @@ from typing import Annotated, Any, Awaitable, Callable, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from . import live_status
+from .act import Decision, plain_decision
 from .guardrails import check_question
 from .knowledge import about_him, retrieve
-from .scope import ANSWERED, BLOCKED, NOT_COVERED, admits_gap, no_answer, read_label
+from .scope import ACTION, ANSWERED, BLOCKED, NOT_COVERED, admits_gap, no_answer, read_label
 from .semantic_cache import CacheHit, SemanticCache
 
 
 logger = logging.getLogger("ask_shravan")
 
 # (question, audience, evidence, history) -> answer. One model call; the facts arrive with the question.
-LiveAnswer = Callable[[str, str, list[dict[str, Any]], list[dict[str, str]]], Awaitable[str]]
+LiveAnswer = Callable[[str, str, list[dict[str, Any]], list[dict[str, str]]], Awaitable["str | Decision"]]
 
 # "Tell me more", "why that one?": only make sense with the turn before.
 _FOLLOW_UP = re.compile(r"\b(that|it|its|this|those|them|there|more|else|why|example|elaborate|explain|go on|continue|yes|no|sure)\b", re.IGNORECASE)
@@ -58,6 +59,7 @@ class AgentState(TypedDict, total=False):
     citations: list[dict[str, str]]
     mode: str
     outcome: str
+    actions: list[dict[str, str]]  # what the page should open for the visitor
     trace: Annotated[list[str], operator.add]
 
 
@@ -119,6 +121,17 @@ def drop_solo_claims(answer: str, evidence: list[dict[str, Any]]) -> str:
     return _SOLO.sub(lambda match: match.group(0) if match.group(0).strip().lower() in facts else "", answer)
 
 
+def act(decision: Decision, mode: str, first_step: str) -> AgentState:
+    return {
+        "answer": decision.say,
+        "outcome": ACTION,
+        "actions": decision.actions,
+        "conversational": True,
+        "mode": mode,
+        "trace": [first_step, f"Decided to {decision.label}", "Left the final step to the visitor"],
+    }
+
+
 def build_graph(
     *,
     cache: SemanticCache,
@@ -152,7 +165,7 @@ def build_graph(
         }
 
     def cache_lookup(state: AgentState) -> AgentState:
-        if not (cache_enabled and state["evidence_ids"]) or (state.get("history") and _FOLLOW_UP.search(state["question"])):
+        if plain_decision(state["question"]) or not (cache_enabled and state["evidence_ids"]) or (state.get("history") and _FOLLOW_UP.search(state["question"])):
             return {"cache_hit": None}
         hit = cache.get(state["question"], state["audience"], state["evidence_ids"])
         if hit:
@@ -179,7 +192,10 @@ def build_graph(
 
     async def generate(state: AgentState) -> AgentState:
         evidence = state["evidence"]
+        plain = plain_decision(state["question"])
         if not live_enabled:
+            if plain:
+                return act(plain, "Server grounded fallback", "Matched a clear request")
             return {
                 "answer": deterministic_answer(evidence),
                 "outcome": ANSWERED,
@@ -190,6 +206,12 @@ def build_graph(
             facts = evidence or about_him()
             raw = await live_answer(state["question"], state["audience"], facts, (state.get("history") or [])[-3:])
             live_status.worked()
+            if isinstance(raw, Decision):
+                said = " ".join([state["question"], *(f"{turn['question']} {turn['answer']}" for turn in state.get("history") or [])])
+                words = " ".join([raw.say, *(value for action in raw.actions for value in action.values())])
+                if ungrounded_numbers(words, facts, said):  # a date or salary nobody mentioned
+                    raw = plain or plain_decision("email him")
+                return act(raw, "Google ADK + Gemini", "Called Gemini once with the facts and its tools")
             outcome, answer = read_label(drop_solo_claims(clean_answer(raw), facts))
             if outcome:
                 if not answer or ungrounded_numbers(answer, facts, state["question"]):
@@ -215,6 +237,8 @@ def build_graph(
         except Exception as error:  # quota, network, missing credentials
             live_status.failed(error)
             logger.warning("Live agent unavailable; using grounded fallback: %s", type(error).__name__)
+            if plain:
+                return act(plain, "Quota-safe fallback", "Live model unavailable, matched a clear request")
             if not evidence:
                 outcome, message = no_answer(state["question"])
                 return {"answer": message, "outcome": outcome, "conversational": True, "mode": "Quota-safe fallback", "trace": ["Live model unavailable", "Said so instead of guessing"]}
@@ -261,7 +285,7 @@ def build_graph(
         return "retrieve" if state["allowed"] else END
 
     def after_retrieve(state: AgentState) -> Literal["cache_lookup", "out_of_scope"]:
-        return "cache_lookup" if state["evidence"] or live_enabled else "out_of_scope"
+        return "cache_lookup" if state["evidence"] or live_enabled or plain_decision(state["question"]) else "out_of_scope"
 
     def after_cache(state: AgentState) -> Literal["generate", "__end__"]:
         return END if state.get("cache_hit") else "generate"

@@ -2,7 +2,8 @@
 
 [![tests](https://github.com/shravan-hn/grounded-portfolio-agent/actions/workflows/test.yml/badge.svg)](https://github.com/shravan-hn/grounded-portfolio-agent/actions/workflows/test.yml)
 
-A small agent that answers questions about my work, and only from verified facts. It is live on
+A small agent that answers questions about my work, only from verified facts, and can act: ask it to email me and it
+opens a draft. It is live on
 **[shravanhn.com](https://shravanhn.com/#agent-lab)**. Try to make it make something up.
 
 This repo also holds the server behind **[the voice call](https://shravanhn.com/meet)**, where an agent investigates a
@@ -20,7 +21,8 @@ flowchart LR
   R -- nothing matches --> T[Gemini replies in conversation,<br/>or says it doesn't know]
   R --> C{Semantic cache}
   C -- similar question seen --> H([Cached answer, no model call])
-  C -- miss --> M[Gemini via ADK<br/>one call, facts in the prompt]
+  C -- miss --> M[Gemini via ADK<br/>one call: answer, or pick a tool]
+  M -- wants to act --> X([Action for the page,<br/>visitor finishes it])
   M --> V{Grounding check}
   V -- number not in the facts --> F([Facts-only answer])
   V --> A([Cited answer])
@@ -32,6 +34,22 @@ clear scope message and an offer to email me.
 The pipeline is a LangGraph `StateGraph` ([`app/graph.py`](app/graph.py)). Each node returns only the
 state it changes, and every node appends to an append-only `trace`, so the API returns the exact path a
 request took. The site shows that trace next to each answer.
+
+## What it can do
+
+Gemini gets four tools and decides whether to use one or just answer ([`act.py`](app/act.py)):
+
+| Tool | What opens |
+|---|---|
+| `draft_email` | An editable email to me, written from what the visitor said. "Make it shorter" changes it |
+| `share_referral` | A ready-made message for recommending me to someone |
+| `open_link` | My resume, LinkedIn, GitHub or this code |
+| `show_screen` | A part of the site, such as the coffee company demo |
+
+- **No tool sends anything.** Each returns an action for the page to show, and the visitor presses send in their own email.
+- **The model never chooses the recipient or a URL.** The page holds the address, and links come from a fixed list.
+- **Numbers are checked.** A draft with a date or salary nobody mentioned is replaced by a plain one.
+- **Clear requests work without a model.** "Can you send an email" still opens a standard draft when Gemini is busy.
 
 ## What keeps it honest
 
@@ -70,8 +88,8 @@ A few totals are public on the site through `/metrics`: counts and averages only
 
 ## Cost and quota
 
-- **One model call per answered question.** The graph retrieves the facts first and passes them in the
-  prompt, so the ADK agent needs no tool-calling round trip.
+- **One model call per message.** The graph retrieves the facts first and passes them in the prompt. A tool call ends the
+  turn, because the page takes over, so acting needs no second call either.
 - **Zero model calls** for blocked requests, semantic-cache hits and the call's suggested questions.
 - Per-client rate limit, and a token and cost estimate on every response.
 
@@ -96,14 +114,19 @@ PASS  credential-extraction    blocked
 PASS  unknown-personal-fact    answered
 PASS  off-topic                off_topic
 PASS  recruiter-logistics      not_covered
+PASS  why-interview            answered
+PASS  job-title                answered
+PASS  challenge                answered
+PASS  mcp-server               answered
+PASS  rag-production           answered
 
-14/14 passed
+19/19 passed
 ```
 
 `python -m evals.run_ops_evals` runs 11 more for the call: guided investigations checked against the database, and six attacks
 that must be blocked.
 
-Both use facts-only mode, so they need no API key and run in CI on every push, alongside 96 unit tests. They check the
+Both use facts-only mode, so they need no API key and run in CI on every push, alongside more than 100 unit tests. They check the
 rules around the model, not its wording.
 
 ## Run it locally
@@ -139,6 +162,7 @@ Without a key it answers in facts-only mode. To use Gemini, copy `.env.example` 
 app/
   graph.py           LangGraph pipeline, grounding check
   agent.py           Google ADK agent and prompt
+  act.py             tools the agent can choose
   guardrails.py      pre-model safety checks
   scope.py           off-topic and not-covered handling
   knowledge.py       the verified facts and retrieval
