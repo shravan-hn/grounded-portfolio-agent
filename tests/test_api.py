@@ -2,12 +2,13 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from app.main import app, request_windows, semantic_cache
+from app import limits
+from app.main import app, semantic_cache
 
 
 class AgentApiTests(unittest.TestCase):
     def setUp(self) -> None:
-        request_windows.clear()
+        limits.reset()
         semantic_cache.clear()
         self.client = TestClient(app)
 

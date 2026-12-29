@@ -7,7 +7,8 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from app.main import app, request_windows
+from app import limits
+from app.main import app
 from app.ops import speaking
 from app.ops.actions import new_state
 
@@ -27,7 +28,7 @@ def tone(frames, streamed=False):
 
 class SpeakingTests(unittest.TestCase):
     def setUp(self) -> None:
-        request_windows.clear()
+        limits.reset()
         speaking._cache.clear()
         self.addCleanup(setattr, speaking, "_paused_until", 0.0)
         self.http = TestClient(app)

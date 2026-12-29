@@ -22,6 +22,7 @@ from .guard import Blocked, ReadOnlyDb, Result
 logger = logging.getLogger("ask_shravan")
 MAX_ROUNDS = 7
 MAX_TURN_SECONDS = 24
+MAX_TURN_TOKENS = 40_000
 MAX_FRUITLESS_ROUNDS = 2  # rounds in a row where every request was refused
 
 # The model replies with exactly this when the question has nothing to do with the company.
@@ -369,24 +370,28 @@ def _for_model(event: Event) -> dict:
     return {"refused_by": event["layer"], "reason": event["reason"]}
 
 
-def run_live(question: str, history: list[dict], run: Run, generate: Callable[[list], Any] = _generate) -> Iterator[Event]:
+def run_live(question: str, history: list[dict], run: Run, generate: Callable[[list], Any] = _generate,
+             spend: Callable[[int], None] | None = None) -> Iterator[Event]:
     from google.genai import types
 
     recap = "\n".join(f"Owner: {turn['question']}\nYou: {turn['answer']}" for turn in history[-3:])
     opening = f"Earlier in this call (query again before repeating any figure):\n{recap}\n\n" if recap else ""
     contents: list = [types.Content(role="user", parts=[types.Part(text=f"{opening}Owner's question: {question}")])]
-    tokens_in = tokens_out = calls = 0
+    tokens_in = tokens_out = calls = counted = 0
     retried = False
     fruitless = 0
 
     for round_number in range(MAX_ROUNDS):
-        if time.monotonic() - run.started > MAX_TURN_SECONDS:
+        if time.monotonic() - run.started > MAX_TURN_SECONDS or tokens_in + tokens_out > MAX_TURN_TOKENS:
             break
         response = generate(contents)
         calls += 1
         usage = getattr(response, "usage_metadata", None)
         tokens_in += getattr(usage, "prompt_token_count", 0) or 0
         tokens_out += (getattr(usage, "candidates_token_count", 0) or 0) + (getattr(usage, "thoughts_token_count", 0) or 0)
+        if spend:  # after every call, so a run that fails halfway still pays for what it used
+            spend(tokens_in + tokens_out - counted)
+            counted = tokens_in + tokens_out
         content = response.candidates[0].content if response.candidates else None
         parts = list(content.parts or []) if content else []
         requests = [part.function_call for part in parts if part.function_call]
@@ -438,12 +443,13 @@ def run_live(question: str, history: list[dict], run: Run, generate: Callable[[l
     yield run.done("live", tokens_in, tokens_out, calls)
 
 
-def investigate(question: str, history: list[dict], state: str, guided: str | None, live: bool, generate: Callable[[list], Any] | None = None) -> Iterator[Event]:
+def investigate(question: str, history: list[dict], state: str, guided: str | None, live: bool, generate: Callable[[list], Any] | None = None,
+                spend: Callable[[int], None] | None = None, over_budget: bool = False) -> Iterator[Event]:
     with ReadOnlyDb() as db:
         if live and guided not in GUIDED:
             run = Run(db, state)
             try:
-                yield from run_live(question, history, run, generate or _generate)
+                yield from run_live(question, history, run, generate or _generate, spend)
                 live_status.worked()
                 return
             except Exception as error:  # quota, network, missing credentials
@@ -457,5 +463,6 @@ def investigate(question: str, history: list[dict], state: str, guided: str | No
             return
         yield run.answer(
             "Gemini is busy, so I could not finish that one. Please try again in a minute, or pick a suggested question." if live
+            else "You have used your share of live questions for now, so other visitors get theirs. Suggested questions still work, or try again in a minute." if over_budget
             else "I can't answer that one without the live model. Try asking why revenue dropped, who was affected, or for a fix.", [])
         yield run.done("guided")

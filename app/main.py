@@ -6,20 +6,19 @@ import os
 import logging
 import time
 import uuid
-from collections import defaultdict, deque
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from . import live_status, metrics, observe
+from . import limits, live_status, metrics, observe
 from .act import Decision, decide
 from .graph import build_graph, estimate_tokens
 from .ops import speaking
 from .ops.hearing import provider
-from .ops.routes import client_id as visitor_id, router as ops_router, take
+from .ops.routes import router as ops_router
 from .semantic_cache import SemanticCache
 
 
@@ -37,7 +36,6 @@ SEMANTIC_CACHE_TTL_SECONDS = int(os.getenv("SEMANTIC_CACHE_TTL_SECONDS", "3600")
 SEMANTIC_CACHE_MAX_ENTRIES = int(os.getenv("SEMANTIC_CACHE_MAX_ENTRIES", "256"))
 SEMANTIC_CACHE_THRESHOLD = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.62"))
 
-request_windows: dict[str, deque[float]] = defaultdict(deque)
 semantic_cache = SemanticCache(
     max_entries=SEMANTIC_CACHE_MAX_ENTRIES,
     ttl_seconds=SEMANTIC_CACHE_TTL_SECONDS,
@@ -104,19 +102,6 @@ class ChatResponse(BaseModel):
     trace: str = ""  # set when the answer was logged, so the visitor can rate it
 
 
-def enforce_rate_limit(client_id: str) -> None:
-    now = time.monotonic()
-    window = request_windows[client_id]
-    while window and now - window[0] > 60:
-        window.popleft()
-    if len(window) >= MAX_REQUESTS_PER_MINUTE:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Portfolio agent rate limit reached. Please try again in a minute.",
-        )
-    window.append(now)
-
-
 async def live_adk_answer(question: str, audience: str, evidence: list[dict[str, object]], history: list[dict[str, str]]) -> str | Decision:
     """One Gemini call through ADK, with the facts the graph already retrieved in the message."""
     from google.adk.runners import Runner
@@ -132,12 +117,18 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
     await session_service.create_session(app_name=APP_NAME, user_id=user_id, session_id=session_id)
     message = types.Content(role="user", parts=[types.Part(text=build_prompt(question, evidence, history))])
 
+    reserved = await run_in_threadpool(limits.reserve, limits.current_visitor.get(), limits.CHAT_ESTIMATE)
     final_text = ""
     calls: list[tuple[str, dict]] = []
-    async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
-        calls += [(call.name, dict(call.args or {})) for call in event.get_function_calls()]
-        if event.is_final_response() and event.content and event.content.parts:
-            final_text = "".join(part.text or "" for part in event.content.parts)
+    try:
+        async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
+            if event.usage_metadata:
+                reserved.used(event.usage_metadata.total_token_count)
+            calls += [(call.name, dict(call.args or {})) for call in event.get_function_calls()]
+            if event.is_final_response() and event.content and event.content.parts:
+                final_text = "".join(part.text or "" for part in event.content.parts)
+    finally:
+        await run_in_threadpool(reserved.settle)
     decision = decide(calls, final_text)
     if decision:
         return decision
@@ -148,7 +139,7 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
 
 @app.get("/live-status")
 def live_state() -> dict[str, bool | str]:
-    return {"live": live_status.is_live(), "speech": provider(), "logging": observe.enabled()}
+    return {"live": live_status.is_live(), "speech": provider(), "logging": observe.enabled(), "sharedLimits": limits.shared()}
 
 
 @app.get("/metrics")
@@ -179,7 +170,10 @@ agent_graph = build_graph(
 
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
-    enforce_rate_limit(request.client.host if request.client else "unknown")
+    visitor = limits.visitor_id(request)
+    if not await run_in_threadpool(limits.take, (f"chat:{visitor}", MAX_REQUESTS_PER_MINUTE, 60)):
+        raise HTTPException(429, "Portfolio agent rate limit reached. Please try again in a minute.")
+    limits.current_visitor.set(visitor)
     started = time.time()
     response, state = await answer_chat(payload)
     response.spoken = speaking.brief(response.answer)
@@ -196,6 +190,8 @@ def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: di
     flags = [] if response.outcome in ("answered", "chat", "action") else [response.outcome]
     if telemetry.mode == "Quota-safe fallback":
         flags.append("fallback")
+    if telemetry.mode == limits.BUDGET_MODE:
+        flags.append("over_budget")
     observe.log(
         trace, "chat", payload.question, response.answer, started, visit=payload.visit, flags=flags,
         model=os.getenv("MODEL_NAME", "gemini-3.5-flash-lite") if telemetry.mode == "Google ADK + Gemini" else "",
@@ -209,7 +205,7 @@ def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: di
 
 @app.post("/v1/feedback")
 def feedback(payload: FeedbackRequest, request: Request) -> dict[str, bool]:
-    if not take(f"feedback:{visitor_id(request)}", 20, 60):
+    if not limits.take((f"feedback:{limits.visitor_id(request)}", 20, 60)):
         raise HTTPException(429, "That was a lot of ratings. Please wait a minute.")
     return {"saved": observe.rate(payload.trace, payload.helpful, payload.comment.strip())}
 

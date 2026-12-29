@@ -20,7 +20,7 @@ class LiveStatusTests(unittest.TestCase):
 
     def test_not_live_when_the_model_is_switched_off(self) -> None:
         with patch.dict(os.environ, {"ENABLE_LIVE_MODEL": "false", "GROQ_API_KEY": "", "LANGFUSE_SECRET_KEY": ""}):
-            self.assertEqual(TestClient(app).get("/live-status").json(), {"live": False, "speech": "", "logging": False})
+            self.assertEqual(TestClient(app).get("/live-status").json(), {"live": False, "speech": "", "logging": False, "sharedLimits": False})
 
     def test_live_only_after_gemini_answers(self) -> None:
         with patch.dict(os.environ, {"ENABLE_LIVE_MODEL": "true"}):

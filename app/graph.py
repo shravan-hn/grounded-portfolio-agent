@@ -26,6 +26,7 @@ from typing import Annotated, Any, Awaitable, Callable, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from . import live_status
+from .limits import BUDGET_MESSAGE, BUDGET_MODE, OverBudget
 from .act import Decision, plain_decision
 from .guardrails import check_question
 from .knowledge import about_him, retrieve
@@ -234,6 +235,13 @@ def build_graph(
                     "trace": ["Called Gemini once with the facts", "Answer notes a gap in the facts"],
                 }
             return {"answer": answer, "outcome": ANSWERED, "mode": "Google ADK + Gemini", "trace": ["Called Gemini once with the facts"]}
+        except OverBudget:  # Gemini is fine; this visitor has had their share
+            trace = ["Token budget reached, so Gemini was not called"]
+            if plain:
+                return act(plain, BUDGET_MODE, trace[0])
+            if not evidence:
+                return {"answer": BUDGET_MESSAGE, "outcome": NOT_COVERED, "conversational": True, "mode": BUDGET_MODE, "trace": trace}
+            return {"answer": deterministic_answer(evidence), "outcome": ANSWERED, "mode": BUDGET_MODE, "trace": trace}
         except Exception as error:  # quota, network, missing credentials
             live_status.failed(error)
             logger.warning("Live agent unavailable; using grounded fallback: %s", type(error).__name__)

@@ -32,6 +32,7 @@ FLAGS = {
     "other_topic": (10, "Treated as not about the company", "Should src/meet/router.js have sent it to the questions about Shravan?"),
     "off_topic": (10, "Treated as not about Shravan", "If it was about him, widen the words in app/scope.py."),
     "fallback": (5, "Gemini was busy", "Nothing to fix in the answer. If this is common, raise the Gemini limit."),
+    "over_budget": (5, "Visitor used their share", "Nothing to fix in the answer. If this is common, raise VISITOR_TOKENS_PER_MINUTE."),
 }
 
 

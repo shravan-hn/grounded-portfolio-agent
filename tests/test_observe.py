@@ -7,7 +7,8 @@ import httpx
 from fastapi.testclient import TestClient
 
 from app import observe
-from app.main import app, request_windows
+from app import limits
+from app.main import app
 from app.ops.actions import new_state
 from evals.review_logs import rank, report
 
@@ -20,7 +21,7 @@ def attributes(span):
 
 class ObserveTests(unittest.TestCase):
     def setUp(self) -> None:
-        request_windows.clear()
+        limits.reset()
         self.sent, self.status = [], 200
         observe._paused_until = 0.0
         observe._client = httpx.Client(base_url="https://langfuse.test", transport=httpx.MockTransport(self.receive))

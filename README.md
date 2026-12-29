@@ -9,7 +9,7 @@ opens a draft. It is live on
 This repo also holds the server behind **[the voice call](https://shravanhn.com/meet)**, where an agent investigates a
 revenue drop at an invented coffee company and you can try to break it.
 
-**Stack:** LangGraph · Google ADK · Gemini · Groq (Whisper, Orpheus) · Langfuse · FastAPI · Python 3.12 · deployed on Vercel
+**Stack:** LangGraph · Google ADK · Gemini · Groq (Whisper, Orpheus) · Langfuse · Redis · FastAPI · Python 3.12 · deployed on Vercel
 
 ## How a question flows
 
@@ -91,7 +91,19 @@ A few totals are public on the site through `/metrics`: counts and averages only
 - **One model call per message.** The graph retrieves the facts first and passes them in the prompt. A tool call ends the
   turn, because the page takes over, so acting needs no second call either.
 - **Zero model calls** for blocked requests, semantic-cache hits and the call's suggested questions.
-- Per-client rate limit, and a token and cost estimate on every response.
+- A token and cost estimate on every response.
+
+## Fair use
+
+Each visitor gets the same share, so one cannot drain it for the rest ([`limits.py`](app/limits.py)).
+
+- **Token budgets, not just request counts:** 20,000 a minute and 200,000 a day per visitor, and 1,500,000 a day for everyone.
+- **Reserve, then correct.** An estimate is held before the model call and replaced with the real count after it, so
+  questions sent at the same moment cannot all slip under the limit.
+- **Shared through Redis.** Each check is one atomic script, so server instances count together. If Redis fails, each
+  instance counts in memory for 30 seconds, then tries again.
+- **Over budget, still useful.** Chat answers from the facts and the call offers its suggested questions, with no model call.
+- **Private.** A visitor is an IP address, stored only as a keyed hash. People behind one office address share a budget.
 
 ## Evals
 
@@ -167,7 +179,8 @@ app/
   scope.py           off-topic and not-covered handling
   knowledge.py       the verified facts and retrieval
   semantic_cache.py  TTL + LRU cache keyed by question similarity and evidence
-  main.py            FastAPI app, rate limit, telemetry
+  main.py            FastAPI app, telemetry
+  limits.py          fair share per visitor: request limits and token budgets
   observe.py         Langfuse logging and ratings
   metrics.py         public totals
   live_status.py     is Gemini really answering?
