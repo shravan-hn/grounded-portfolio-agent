@@ -4,7 +4,7 @@ import unittest
 from app.agent import root_agent
 from app.graph import build_graph
 from app.knowledge import KNOWLEDGE
-from app.scope import NOT_COVERED_MESSAGE, OFF_TOPIC_MESSAGE, admits_gap, is_about_shravan, read_label
+from app.scope import NOT_COVERED_MESSAGE, OFF_TOPIC_MESSAGE, admits_gap, is_about_shravan, read_label, no_answer
 from app.semantic_cache import SemanticCache
 
 
@@ -106,6 +106,14 @@ class ScopeRoutingTests(unittest.TestCase):
     def test_gap_in_an_answer_is_never_off_topic(self) -> None:
         state = run(make_graph("It uses LangGraph. The portfolio does not mention the hosting cost."), "How does this agent work?")
         self.assertEqual(state["outcome"], "not_covered")
+
+    def test_real_questions_from_the_log(self) -> None:
+        from app.knowledge import retrieve
+        for question in ("Do you have a limit set up here for this call?", "Oh what what has he worked on caching"):
+            self.assertIn("fair-use", [item["item_id"] for item in retrieve(question)][:2], question)
+        self.assertEqual(no_answer("hello")[0], "chat")
+        self.assertEqual(no_answer("Hey there, nice site!")[0], "chat")
+        self.assertEqual(no_answer("hello, what is the capital of France?")[0], "off_topic")
 
     def test_unanswered_questions_are_not_cached(self) -> None:
         calls = []

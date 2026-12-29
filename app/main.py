@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -19,7 +19,7 @@ from .act import Decision, decide
 from .graph import build_graph, estimate_tokens
 from .ops import speaking
 from .ops.hearing import provider
-from .ops.routes import router as ops_router
+from .ops.routes import note_refusal, router as ops_router
 from .semantic_cache import SemanticCache
 
 
@@ -101,6 +101,7 @@ class ChatResponse(BaseModel):
     telemetry: Telemetry
     spoken: str = ""  # the first sentences, for the call to read out
     speech: str = ""  # swap this at /ops/speak for audio of `spoken`
+    share: dict[str, int | str] = Field(default_factory=dict)  # after a live answer: left (percent), window, used (tokens)
     trace: str = ""  # set when the answer was logged, so the visitor can rate it
 
 
@@ -120,18 +121,30 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
     message = types.Content(role="user", parts=[types.Part(text=build_prompt(question, evidence, history))])
 
     reserved = await run_in_threadpool(limits.reserve, limits.current_visitor.get(), limits.CHAT_ESTIMATE)
-    final_text = ""
+    final_text = error_name = ""
+    asked, usage = time.time(), None
     calls: list[tuple[str, dict]] = []
     try:
         async with asyncio.timeout(MODEL_TIMEOUT_SECONDS):
             async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
                 if event.usage_metadata:
                     reserved.used(event.usage_metadata.total_token_count)
+                    usage = observe.usage_of(event.usage_metadata)
                 calls += [(call.name, dict(call.args or {})) for call in event.get_function_calls()]
                 if event.is_final_response() and event.content and event.content.parts:
                     final_text = "".join(part.text or "" for part in event.content.parts)
+    except Exception as error:
+        error_name = type(error).__name__
+        raise
     finally:
-        await run_in_threadpool(reserved.settle)
+        observe.step(
+            "Gemini", asked, kind="generation", model=root_agent.model, usage=usage, ok=not error_name,
+            input={"question": question, "facts": [item["item_id"] for item in evidence], "earlier_turns": len(history)},
+            output=error_name or final_text or {"tools": calls},
+        )
+        share = await run_in_threadpool(reserved.settle)
+        if (current := limits.current_share.get()) is not None:
+            current.update(share, used=reserved.spent)
     decision = decide(calls, final_text)
     if decision:
         return decision
@@ -172,32 +185,38 @@ agent_graph = build_graph(
 
 
 @app.post("/v1/chat", response_model=ChatResponse)
-async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
+async def chat(payload: ChatRequest, request: Request, later: BackgroundTasks) -> ChatResponse:
     visitor = limits.visitor_id(request)
     if not await run_in_threadpool(limits.take, (f"chat:{visitor}", MAX_REQUESTS_PER_MINUTE, 60)):
+        await run_in_threadpool(note_refusal, visitor, "chat", payload.visit)
         raise HTTPException(429, "Portfolio agent rate limit reached. Please try again in a minute.")
     limits.current_visitor.set(visitor)
+    share: dict = {}
+    limits.current_share.set(share)
+    steps = observe.start_steps()
     started = time.time()
     response, state = await answer_chat(payload)
     response.spoken = speaking.brief(response.answer)
     response.speech = speaking.ticket(response.spoken)
     trace = observe.new_trace()
     if trace:
-        await run_in_threadpool(log_chat, trace, payload, response, state, started)
+        later.add_task(log_chat, trace, payload, response, state, started, time.time(), steps)
         response.trace = trace
+    if share:
+        response.share = share
     return response
 
 
-def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: dict, started: float) -> None:
+def log_chat(trace: str, payload: ChatRequest, response: ChatResponse, state: dict, started: float, ended: float, steps: list[dict]) -> None:
     telemetry = response.telemetry
     flags = [] if response.outcome in ("answered", "chat", "action") else [response.outcome]
     if telemetry.mode == "Quota-safe fallback":
-        flags.append("fallback")
+        timed_out = any(step["output"] == "TimeoutError" for step in steps)
+        flags.append("timed_out" if timed_out else "fallback")
     if telemetry.mode == limits.BUDGET_MODE:
         flags.append("over_budget")
     observe.log(
-        trace, "chat", payload.question, response.answer, started, visit=payload.visit, flags=flags,
-        model=os.getenv("MODEL_NAME", "gemini-3.5-flash-lite") if telemetry.mode == "Google ADK + Gemini" else "",
+        trace, "chat", payload.question, response.answer, started, ended=ended, visit=payload.visit, flags=flags, steps=steps,
         details={
             "outcome": response.outcome, "mode": telemetry.mode, "cache": telemetry.cacheStatus,
             "facts": state.get("evidence_ids", []),

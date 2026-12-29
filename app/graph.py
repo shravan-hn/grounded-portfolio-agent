@@ -21,11 +21,12 @@ from __future__ import annotations
 import logging
 import operator
 import re
+import time
 from typing import Annotated, Any, Awaitable, Callable, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from . import live_status
+from . import live_status, observe
 from .limits import BUDGET_MESSAGE, BUDGET_MODE, OverBudget
 from .act import Decision, plain_decision
 from .guardrails import check_question
@@ -155,10 +156,11 @@ def build_graph(
         }
 
     def retrieve_evidence(state: AgentState) -> AgentState:
-        question, history = state["question"], state.get("history") or []
+        question, history, started = state["question"], state.get("history") or [], time.time()
         evidence = retrieve(question)
         if history and _FOLLOW_UP.search(question) and all(item["item_id"] == "profile" for item in evidence):
             evidence = retrieve(" ".join([question, *(turn["question"] for turn in history[-2:])]))
+        observe.step("Find the facts", started, kind="retriever", input=question, output=[item["item_id"] for item in evidence] or "nothing matched")
         return {
             "evidence": evidence,
             "evidence_ids": [str(item["item_id"]) for item in evidence],
@@ -168,7 +170,9 @@ def build_graph(
     def cache_lookup(state: AgentState) -> AgentState:
         if plain_decision(state["question"]) or not (cache_enabled and state["evidence_ids"]) or (state.get("history") and _FOLLOW_UP.search(state["question"])):
             return {"cache_hit": None}
+        started = time.time()
         hit = cache.get(state["question"], state["audience"], state["evidence_ids"])
+        observe.step("Look in the cache", started, input=state["question"], output=f"hit, {hit.similarity:.0%} similar" if hit else "miss")
         if hit:
             return {
                 "cache_hit": hit,
@@ -261,6 +265,7 @@ def build_graph(
         if state.get("conversational"):
             return {"trace": ["Grounding check passed"]}
         bad = ungrounded_numbers(state["answer"], state["evidence"], state["question"])
+        observe.step("Check the numbers", time.time(), output=f"not in the facts: {', '.join(bad[:3])}" if bad else "passed", ok=not bad)
         if not bad:
             return {"trace": ["Grounding check passed"]}
         return {

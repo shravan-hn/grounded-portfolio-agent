@@ -14,7 +14,7 @@ import re
 import time
 from typing import Any, Callable, Iterator
 
-from .. import live_status
+from .. import live_status, observe
 from .actions import Rejected, propose
 from .data import COMPANY, SCHEMA_NOTES
 from .guard import Blocked, ReadOnlyDb, Result
@@ -371,31 +371,38 @@ def _for_model(event: Event) -> dict:
 
 
 def run_live(question: str, history: list[dict], run: Run, generate: Callable[[list], Any] = _generate,
-             spend: Callable[[int], None] | None = None) -> Iterator[Event]:
+             on_call: Callable[[dict, dict], None] | None = None) -> Iterator[Event]:
     from google.genai import types
 
     recap = "\n".join(f"Owner: {turn['question']}\nYou: {turn['answer']}" for turn in history[-3:])
     opening = f"Earlier in this call (query again before repeating any figure):\n{recap}\n\n" if recap else ""
     contents: list = [types.Content(role="user", parts=[types.Part(text=f"{opening}Owner's question: {question}")])]
-    tokens_in = tokens_out = calls = counted = 0
+    tokens_in = tokens_out = calls = 0
     retried = False
     fruitless = 0
 
     for round_number in range(MAX_ROUNDS):
         if time.monotonic() - run.started > MAX_TURN_SECONDS or tokens_in + tokens_out > MAX_TURN_TOKENS:
             break
-        response = generate(contents)
+        asked = time.time()
+        call = {"kind": "generation", "model": os.getenv("MODEL_NAME", "gemini-3.5-flash-lite"), "input": f"Round {round_number + 1}"}
+        try:
+            response = generate(contents)
+        except Exception as error:
+            if on_call:
+                on_call({}, observe.step("Gemini", asked, ok=False, output=type(error).__name__, **call))
+            raise
         calls += 1
         usage = getattr(response, "usage_metadata", None)
-        tokens_in += getattr(usage, "prompt_token_count", 0) or 0
-        tokens_out += (getattr(usage, "candidates_token_count", 0) or 0) + (getattr(usage, "thoughts_token_count", 0) or 0)
-        if spend:  # after every call, so a run that fails halfway still pays for what it used
-            spend(tokens_in + tokens_out - counted)
-            counted = tokens_in + tokens_out
+        counts = observe.usage_of(usage)
+        tokens_in += counts["input"]
+        tokens_out += counts["output"]
         content = response.candidates[0].content if response.candidates else None
         parts = list(content.parts or []) if content else []
         requests = [part.function_call for part in parts if part.function_call]
         text = "".join(part.text for part in parts if part.text and not part.thought).strip()
+        if on_call:  # after every call, so a run that fails halfway still pays for what it used
+            on_call(counts, observe.step("Gemini", asked, usage=counts, output=text or {"tools": [request.name for request in requests]}, **call))
 
         if requests:
             if round_number == 0 and text:
@@ -444,12 +451,12 @@ def run_live(question: str, history: list[dict], run: Run, generate: Callable[[l
 
 
 def investigate(question: str, history: list[dict], state: str, guided: str | None, live: bool, generate: Callable[[list], Any] | None = None,
-                spend: Callable[[int], None] | None = None, over_budget: bool = False) -> Iterator[Event]:
+                on_call: Callable[[dict, dict], None] | None = None, over_budget: bool = False) -> Iterator[Event]:
     with ReadOnlyDb() as db:
         if live and guided not in GUIDED:
             run = Run(db, state)
             try:
-                yield from run_live(question, history, run, generate or _generate, spend)
+                yield from run_live(question, history, run, generate or _generate, on_call)
                 live_status.worked()
                 return
             except Exception as error:  # quota, network, missing credentials

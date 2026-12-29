@@ -19,6 +19,7 @@ import os
 import threading
 import time
 from contextvars import ContextVar
+from typing import Any
 
 import httpx
 from dotenv import load_dotenv
@@ -55,14 +56,16 @@ for i, key in ipairs(KEYS) do
 end
 return 0
 """
-# A window that already ended is left alone, and a count never goes below zero.
+# A window that already ended is left alone, and a count never goes below zero. Returns the new counts.
 _ADJUST = """
 for _, key in ipairs(KEYS) do
   if redis.call('EXISTS', key) == 1 then
     if redis.call('INCRBY', key, ARGV[1]) < 0 then redis.call('SET', key, '0', 'KEEPTTL') end
   end
 end
-return 0
+local used = {}
+for i, key in ipairs(KEYS) do used[i] = tonumber(redis.call('GET', key) or '0') end
+return used
 """
 
 
@@ -92,13 +95,14 @@ class Memory:
                 self._counts[key] = (used + amount, self._counts[key][1] if used else now + seconds)
         return 0
 
-    def adjust(self, keys: list[str], change: int) -> None:
+    def adjust(self, keys: list[str], change: int) -> list[int]:
         now = time.monotonic()
         with self._lock:
             for key in keys:
                 used, ends = self._counts.get(key, (0, 0.0))
                 if now < ends:
                     self._counts[key] = (max(0, used + change), ends)
+            return [self._used(key, now) for key in keys]
 
     def clear(self) -> None:
         with self._lock:
@@ -112,20 +116,22 @@ class Redis:
         self._url = url
         self._http = httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=REDIS_TIMEOUT_SECONDS, transport=transport)
 
-    def _eval(self, script: str, keys: list[str], args: list[int]) -> int:
-        command = ["EVAL", script, str(len(keys)), *(f"ask:{key}" for key in keys), *(str(arg) for arg in args)]
-        response = self._http.post(self._url, json=command)
+    def run(self, *command: str | int) -> Any:
+        response = self._http.post(self._url, json=[str(part) for part in command])
         response.raise_for_status()
-        return int(response.json()["result"])
+        return response.json()["result"]
+
+    def _eval(self, script: str, keys: list[str], args: list[int]) -> Any:
+        return self.run("EVAL", script, len(keys), *(f"ask:{key}" for key in keys), *args)
 
     def take(self, rules: list[Rule], amount: int) -> int:
         numbers = [amount]
         for _, limit, seconds in rules:
             numbers += [limit, seconds]
-        return self._eval(_TAKE, [key for key, _, _ in rules], numbers)
+        return int(self._eval(_TAKE, [key for key, _, _ in rules], numbers))
 
-    def adjust(self, keys: list[str], change: int) -> None:
-        self._eval(_ADJUST, keys, [change])
+    def adjust(self, keys: list[str], change: int) -> list[int]:
+        return [int(count) for count in self._eval(_ADJUST, keys, [change])]
 
 
 _memory = Memory()
@@ -134,7 +140,8 @@ _redis_lock = threading.Lock()
 _redis_rests_until = float("-inf")
 
 
-def _shared() -> Redis | None:
+def shared_store() -> Redis | None:
+    """Redis when it is configured and working. After a fault, call store_failed() so everyone rests from it."""
     global _redis
     # The Vercel integration sets the KV_ names; Upstash's own console gives the UPSTASH_ ones.
     url = os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL")
@@ -147,19 +154,19 @@ def _shared() -> Redis | None:
         return _redis
 
 
-def _failed(error: Exception) -> None:
+def store_failed(error: Exception) -> None:
     global _redis_rests_until
     _redis_rests_until = time.monotonic() + REDIS_REST_SECONDS
-    logger.warning("Shared limits unavailable, counting in memory: %s", type(error).__name__)
+    logger.warning("Redis unavailable, using memory: %s", type(error).__name__)
 
 
 def _take(rules: list[Rule], amount: int) -> tuple[bool, Memory | Redis]:
-    store = _shared()
+    store = shared_store()
     if store:
         try:
             return store.take(rules, amount) == 0, store
         except Exception as error:  # network, wrong token, service limit
-            _failed(error)
+            store_failed(error)
     return _memory.take(rules, amount) == 0, _memory
 
 
@@ -175,19 +182,29 @@ class Reservation:
         self._keys, self._held, self._store = keys, held, store
         self.spent = 0
         self._settled = False
+        self._share: dict[str, int | str] = {}
 
     def used(self, tokens: int | None) -> None:
         self.spent += tokens or 0
 
-    def settle(self) -> None:
+    def settle(self) -> dict[str, int | str]:
+        """Corrects the count, and says how much of this visitor's share is left: {"left": 82, "window": "minute"}."""
         if self._settled:
-            return
+            return self._share
         self._settled = True
-        if change := self.spent - self._held:
-            try:
-                self._store.adjust(self._keys, change)
-            except Exception as error:
-                _failed(error)
+        try:
+            counts = self._store.adjust(self._keys, self.spent - self._held)
+            self._share = _share(*counts[:2])
+        except Exception as error:
+            store_failed(error)
+        return self._share
+
+
+def _share(minute: int = 0, day: int = 0) -> dict[str, int | str]:
+    """Whichever runs out first is the one worth showing."""
+    left = {"minute": 1 - minute / VISITOR_TOKENS_PER_MINUTE, "day": 1 - day / VISITOR_TOKENS_PER_DAY}
+    window = min(left, key=left.get)
+    return {"left": max(0, min(100, int(100 * left[window]))), "window": window}
 
 
 def reserve(visitor: str, estimate: int) -> Reservation:
@@ -204,6 +221,8 @@ def reserve(visitor: str, estimate: int) -> Reservation:
 
 _salt = (os.getenv("OPS_SIGNING_KEY") or os.getenv("GOOGLE_API_KEY") or "local").encode()
 current_visitor: ContextVar[str] = ContextVar("current_visitor", default="unknown")
+# Filled in by the model call and read by the route: {"left", "window", "used"}.
+current_share: ContextVar[dict | None] = ContextVar("current_share", default=None)
 
 
 def visitor_id(request: Request) -> str:
@@ -222,7 +241,7 @@ def visitor_id(request: Request) -> str:
 
 
 def shared() -> bool:
-    return _shared() is not None
+    return shared_store() is not None
 
 
 def reset() -> None:

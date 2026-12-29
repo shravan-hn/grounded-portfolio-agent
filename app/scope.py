@@ -61,8 +61,14 @@ def is_about_shravan(question: str) -> bool:
     return bool(_ABOUT_SHRAVAN.search(question))
 
 
+_GREETING = re.compile(r"\s*(hi|hello|hey|good (morning|afternoon|evening)|thanks|thank you)\b[^?]{0,40}[^\w?]*$", re.IGNORECASE)
+GREETING_MESSAGE = "Hello! I'm Shravan's AI assistant. Ask me about his projects, his experience or what he is looking for next."
+
+
 def no_answer(question: str) -> tuple[str, str]:
     """(outcome, message) for a question the verified facts can't answer."""
+    if _GREETING.match(question):  # only seen when the model is busy; it greets people itself
+        return CHAT, GREETING_MESSAGE
     if is_about_shravan(question):
         return NOT_COVERED, NOT_COVERED_MESSAGE
     return OFF_TOPIC, OFF_TOPIC_MESSAGE

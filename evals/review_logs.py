@@ -32,6 +32,7 @@ FLAGS = {
     "other_topic": (10, "Treated as not about the company", "Should src/meet/router.js have sent it to the questions about Shravan?"),
     "off_topic": (10, "Treated as not about Shravan", "If it was about him, widen the words in app/scope.py."),
     "fallback": (5, "Gemini was busy", "Nothing to fix in the answer. If this is common, raise the Gemini limit."),
+    "timed_out": (20, "Gemini stalled", "The visitor waited 12 seconds and got prepared facts. If this is common, look at Gemini's status."),
     "over_budget": (5, "Visitor used their share", "Nothing to fix in the answer. If this is common, raise VISITOR_TOKENS_PER_MINUTE."),
 }
 
@@ -57,6 +58,7 @@ def fetch(days: int, environment: str) -> tuple[list[dict], dict[str, dict]]:
     answers = _pages("/api/public/v2/observations", {
         "fromStartTime": since, "isRootObservation": "true", "environment": environment, "fields": "core,basic,io,metadata", "limit": 200})
     ratings = _pages("/api/public/v3/scores", {"name": observe.FEEDBACK, "fromTimestamp": since, "fields": "details,subject", "limit": 100})
+    answers = [row for row in answers if row.get("name") in observe.ANSWERS]
     return answers, {row["subject"]["id"]: row for row in ratings if row.get("subject")}
 
 

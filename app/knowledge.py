@@ -122,6 +122,14 @@ KNOWLEDGE: tuple[KnowledgeItem, ...] = (
         "/meet",
     ),
     KnowledgeItem(
+        "fair-use",
+        "Limits, cache and tracing on this site",
+        ("limit", "limits", "quota", "budget", "token", "tokens", "cache", "cached", "caching", "langfuse", "tracing", "trace", "logged", "logging"),
+        "Shravan built fair-use limits and caching into this site's AI, so one visitor can't use up the live answers for everyone. Each visitor gets the same share of model tokens by the minute and by the day, counted in Redis so every server agrees. An estimate is held before each model call and corrected with the real count. When a share is used up, the chat answers from saved facts and the call still offers its suggested questions. Answers to similar standalone questions are reused from a cache for up to an hour. Questions and answers are traced in Langfuse, and visitors can rate them.",
+        "Portfolio · How I check it",
+        "#quality",
+    ),
+    KnowledgeItem(
         "stack",
         "Technical stack",
         ("stack", "skills", "technologies", "tools", "python", "typescript", "nestjs", "fastapi", "docker", "aws", "langchain", "model", "llm"),

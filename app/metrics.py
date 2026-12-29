@@ -29,7 +29,7 @@ def _query(view: str, metrics: list[tuple[str, str]], filters: list[tuple[str, o
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     query = {
         "view": view, "metrics": [{"measure": measure, "aggregation": how} for measure, how in metrics],
-        "filters": [{"column": column, "operator": "=", "value": value, "type": kind} for column, value, kind in filters],
+        "filters": [{"column": column, "operator": "any of" if isinstance(value, list) else "=", "value": value, "type": kind} for column, value, kind in filters],
         "fromTimestamp": (now - timedelta(days=DAYS)).strftime(stamp), "toTimestamp": now.strftime(stamp),
     }
     response = observe.client().get("/api/public/v2/metrics", params={"query": json.dumps(query)}, timeout=6)
@@ -44,8 +44,8 @@ def _number(row: dict, measure: str, how: str) -> float:
 
 def _read() -> dict:
     public = ("environment", "production", "string")
-    answers = _query("observations", [("count", "count"), ("latency", "p50")], [public, ("isRootObservation", True, "boolean")])
-    checks = _query("observations", [("count", "count")], [public, ("isRootObservation", False, "boolean")])
+    answers = _query("observations", [("count", "count"), ("latency", "p50")], [public, ("isRootObservation", True, "boolean"), ("name", list(observe.ANSWERS), "stringOptions")])
+    checks = _query("observations", [("count", "count")], [public, ("type", "TOOL", "string")])
     ratings = _query("scores-boolean", [("count", "count"), ("value", "avg")], [public, ("name", observe.FEEDBACK, "string")])
     count, rated = int(_number(answers, "count", "count")), int(_number(ratings, "count", "count"))
     return {

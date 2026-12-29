@@ -75,7 +75,8 @@ The company, its customers and its data are invented.
 
 ## Finding and fixing wrong answers
 
-1. **Trace.** With keys set, each question, answer and query is logged to [Langfuse](https://langfuse.com). Emails, phone
+1. **Trace.** With keys set, each question is logged to [Langfuse](https://langfuse.com) with its steps: facts found, cache,
+   every Gemini call with its tokens, queries and number checks. Voice requests are logged without the words. Emails, phone
    numbers and keys are removed first ([`observe.py`](app/observe.py)).
 2. **Rate.** Visitors mark an answer right or wrong.
 3. **Review.** `python -m evals.review_logs` lists the worst answers first.
@@ -103,6 +104,7 @@ Each visitor gets the same share, so one cannot drain it for the rest ([`limits.
 - **Shared through Redis.** Each check is one atomic script, so server instances count together. If Redis fails, each
   instance counts in memory for 30 seconds, then tries again.
 - **Over budget, still useful.** Chat answers from the facts and the call offers its suggested questions, with no model call.
+- **Visible.** Each live answer shows the visitor how much of their share is left.
 - **Private.** A visitor is an IP address, stored only as a keyed hash. People behind one office address share a budget.
 
 ## Evals
@@ -162,10 +164,12 @@ Without a key it answers in facts-only mode. To use Gemini, copy `.env.example` 
 
 ## Design choices
 
-- **Keyword retrieval, not embeddings.** There are 17 hand-written facts. Transparent whole-word scoring is
+- **Keyword retrieval, not embeddings.** There are 18 hand-written facts. Transparent whole-word scoring is
   easier to audit and test than a vector index at this size, and it can't match "capital" to "api".
-- **Process-local semantic cache.** Good enough for a portfolio on serverless. A shared cache (Redis) is the
-  next step if traffic ever needs it.
+- **A semantic cache without embeddings, shared through Redis.** Two questions match only when their main fact is the
+  same, most of their words are, and neither adds a deciding word: "When did he build it?" never gets the answer to "Did he
+  build it?". Changing the facts or instructions starts a fresh cache.
+- **Nothing personal is reused.** Answers to people who introduce themselves, or given mid-conversation, are never cached.
 - **Only full answers are cached**, so a cache hit is never a "don't know".
 
 ## Layout

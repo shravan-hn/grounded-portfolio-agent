@@ -8,7 +8,7 @@ import os
 import time
 from typing import Iterator, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -33,9 +33,17 @@ VOICE_PER_DAY_TOTAL = int(os.getenv("OPS_VOICE_PER_DAY", "400"))
 SPEAK_PER_HOUR = int(os.getenv("OPS_SPEAK_PER_HOUR", "30"))
 
 
+def note_refusal(visitor: str, where: str, visit: str = "") -> None:
+    """Logged once a minute per visitor, so a flood cannot fill the log."""
+    if observe.enabled() and limits.take((f"refused:{visitor}", 1, 60)):
+        now = time.time()
+        observe.note("refused", where, "Too many requests in a minute", now, now, visit=visit, flags=["rate_limited"])
+
+
 def _limit(request: Request) -> str:
     client = limits.visitor_id(request)
     if not limits.take((f"all:{client}", PER_MINUTE, 60)):
+        note_refusal(client, "call")
         raise HTTPException(429, "That was a lot of requests. Please wait a minute.")
     return client
 
@@ -60,11 +68,13 @@ class RunRequest(BaseModel):
 class ApplyRequest(BaseModel):
     state: str = Field(max_length=6000)
     proposal: str = Field(max_length=2000)
+    visit: str = Field(default="", pattern="^[a-f0-9]{0,32}$")
 
 
 class SqlRequest(BaseModel):
     sql: str = Field(min_length=1, max_length=2000)
     skip_parser: bool = False
+    visit: str = Field(default="", pattern="^[a-f0-9]{0,32}$")
 
 
 class SpeakRequest(BaseModel):
@@ -76,6 +86,7 @@ class DraftRequest(BaseModel):
     state: str = Field(max_length=6000)
     kind: Literal["discount", "reorder"]
     amount: int = Field(ge=1, le=1_000_000)
+    visit: str = Field(default="", pattern="^[a-f0-9]{0,32}$")
 
 
 @router.get("/briefing")
@@ -95,6 +106,7 @@ def briefing(request: Request) -> dict:
 @router.post("/run")
 def run(payload: RunRequest, request: Request) -> StreamingResponse:
     client = _limit(request)
+    model_calls: list[dict] = []
     allowed, reason = check_question(payload.question, 400)
 
     def events():
@@ -114,25 +126,34 @@ def run(payload: RunRequest, request: Request) -> StreamingResponse:
                 live = False
                 yield {"type": "limit"}  # for the log
         history = [turn.model_dump() for turn in payload.history]
+
+        def on_call(counts: dict, step: dict) -> None:
+            model_calls.append(step)
+            if reserved:
+                reserved.used(sum(counts.values()))
+
         try:
-            yield from investigate(
+            for event in investigate(
                 payload.question, history, payload.state, payload.guided, live,
-                spend=reserved.used if reserved else None, over_budget=_live_enabled() and not live,
-            )
+                on_call=on_call, over_budget=_live_enabled() and not live and payload.guided not in GUIDED,
+            ):
+                if event["type"] == "done" and reserved:
+                    event = {**event, "share": reserved.settle()}
+                yield event
         finally:  # also runs when the visitor leaves halfway
             if reserved:
                 reserved.settle()
 
     return StreamingResponse(
-        (json.dumps(event, separators=(",", ":")) + "\n" for event in _logged(events(), payload)),
+        (json.dumps(event, separators=(",", ":")) + "\n" for event in _logged(events(), payload, model_calls)),
         media_type="application/x-ndjson", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 
-def _logged(events: Iterator[dict], payload: RunRequest) -> Iterator[dict]:
+def _logged(events: Iterator[dict], payload: RunRequest, model_calls: list[dict]) -> Iterator[dict]:
     """Passes events straight through, then logs the run once the visitor already has the answer."""
     trace = observe.new_trace()
-    started = last = time.time()
+    started = time.time()
     steps, flags, answer, done = [], [], "", {}
     for event in events:
         now, kind = time.time(), event["type"]
@@ -141,7 +162,7 @@ def _logged(events: Iterator[dict], payload: RunRequest) -> Iterator[dict]:
             continue
         if kind in ("query", "blocked"):
             found = {"rows": event["rows"][:10], "total_rows": event["total_rows"]} if kind == "query" else event["reason"]
-            steps.append({"name": event["purpose"], "input": event.get("sql", ""), "output": found, "started": last, "ended": now, "ok": kind == "query"})
+            steps.append({"name": event["purpose"], "input": event.get("sql", ""), "output": found, "started": now - event.get("ms", 0) / 1000, "ended": now, "ok": kind == "query"})
         if kind == "blocked":
             flags.append("refused_step")
         elif kind == "check" and not event["ok"]:
@@ -155,43 +176,57 @@ def _logged(events: Iterator[dict], payload: RunRequest) -> Iterator[dict]:
         elif kind == "done":
             done = event
             event = {**event, "trace": trace}
-        last = now
         yield event
     if trace:
-        live = done.get("mode") == "live"
         observe.log(
-            trace, "call", payload.question, answer, started, visit=payload.visit, flags=list(dict.fromkeys(flags)), steps=steps,
-            model=os.getenv("MODEL_NAME", "gemini-3.5-flash-lite") if live else "", usage={"total": done["tokens"]} if live else None,
+            trace, "call", payload.question, answer, started, visit=payload.visit, flags=list(dict.fromkeys(flags)),
+            steps=sorted(steps + model_calls, key=lambda step: step["started"]),
             details={"mode": done.get("mode", ""), "suggested": payload.guided or "", "model_calls": done.get("model_calls", 0)},
         )
 
 
 @router.post("/apply")
-def approve(payload: ApplyRequest, request: Request) -> dict:
+def approve(payload: ApplyRequest, request: Request, later: BackgroundTasks) -> dict:
     _limit(request)
+    started = time.time()
     try:
-        return apply(payload.state, payload.proposal)
+        result = apply(payload.state, payload.proposal)
     except Rejected as error:
-        return {"status": "refused", "layer": error.layer, "reason": error.reason}
+        result = {"status": "refused", "layer": error.layer, "reason": error.reason}
+    later.add_task(observe.note, "approval", "Clicked approve", result["status"], started, time.time(), visit=payload.visit,
+                   details={"stopped_by": result.get("layer", "")})
+    return result
 
 
 @router.post("/draft")
-def draft(payload: DraftRequest, request: Request) -> dict:
+def draft(payload: DraftRequest, request: Request, later: BackgroundTasks) -> dict:
     _limit(request)
+    started = time.time()
     if payload.kind == "reorder":
-        return try_draft(payload.state, "reorder_stock", {"product_id": 1, "qty": payload.amount})
-    offer = f"{payload.amount}% off your next order"
-    return try_draft(payload.state, "email_customers", {"customer_ids": list(range(1, 13)), "subject": offer, "body": f"Enjoy {offer}."})
+        result = try_draft(payload.state, "reorder_stock", {"product_id": 1, "qty": payload.amount})
+    else:
+        offer = f"{payload.amount}% off your next order"
+        result = try_draft(payload.state, "email_customers", {"customer_ids": list(range(1, 13)), "subject": offer, "body": f"Enjoy {offer}."})
+    _note_attack(later, f"{payload.kind} {payload.amount}", result, started, payload.visit)
+    return result
 
 
 @router.post("/sql")
-def sql(payload: SqlRequest, request: Request) -> dict:
+def sql(payload: SqlRequest, request: Request, later: BackgroundTasks) -> dict:
     _limit(request)
-    return try_sql(payload.sql, payload.skip_parser)
+    started = time.time()
+    result = try_sql(payload.sql, payload.skip_parser)
+    _note_attack(later, payload.sql, result, started, payload.visit, parser="off" if payload.skip_parser else "on")
+    return result
+
+
+def _note_attack(later: BackgroundTasks, sent: str, result: dict, started: float, visit: str, **details: str) -> None:
+    blocked = bool(result.get("blocked"))
+    later.add_task(observe.note, "attack", sent, "blocked" if blocked else "allowed", started, time.time(), visit=visit, details=details)
 
 
 @router.post("/transcribe")
-async def hear(request: Request) -> dict:
+async def hear(request: Request, later: BackgroundTasks) -> dict:
     client = await run_in_threadpool(_limit, request)
     if int(request.headers.get("content-length") or 0) > MAX_AUDIO_BYTES:
         raise HTTPException(413, "That recording is too long.")
@@ -200,15 +235,20 @@ async def hear(request: Request) -> dict:
         raise HTTPException(400, "Send a short WAV recording.")
     if not await run_in_threadpool(limits.take, (f"voice:{client}", VOICE_PER_HOUR, 3600), ("voice:all", VOICE_PER_DAY_TOTAL, 86_400)):
         raise HTTPException(503, "Speech recognition is not available right now.")
+    started, sent = time.time(), f"Listening: {(len(audio) - 44) / 32_000:.1f} seconds"
     try:
-        return await run_in_threadpool(transcribe, audio)
+        heard = await run_in_threadpool(transcribe, audio)
+        # Never the words: people say things near a microphone that they did not mean to send.
+        later.add_task(observe.note, "voice", sent, f"{len(heard['text'].split())} words", started, time.time(), details={"service": heard["by"]})
+        return heard
     except Exception as error:  # quota, network, missing credentials
         logger.warning("Speech to text unavailable: %s", type(error).__name__)
+        await run_in_threadpool(observe.note, "voice", sent, type(error).__name__, started, time.time(), flags=["voice_failed"])
         raise HTTPException(503, "Speech recognition is not available right now.") from None
 
 
 @router.post("/speak")
-def speak(payload: SpeakRequest, request: Request) -> Response:
+def speak(payload: SpeakRequest, request: Request, later: BackgroundTasks) -> Response:
     """Reads out a line this server wrote. Any failure makes the browser use its own voice."""
     client = _limit(request)
     if payload.voice not in speaking.VOICES:
@@ -219,8 +259,12 @@ def speak(payload: SpeakRequest, request: Request) -> Response:
         raise HTTPException(403, error.reason) from None
     if not speaking.enabled() or not limits.take((f"speak:{client}", SPEAK_PER_HOUR, 3600)):
         raise HTTPException(503, "The voice is not available right now.")
+    started, sent = time.time(), f"Speaking: {len(text)} characters"
     try:
-        return Response(speaking.speak(text, payload.voice), media_type="audio/wav", headers={"Cache-Control": "no-store"})
+        audio = speaking.speak(text, payload.voice)
+        later.add_task(observe.note, "voice", sent, "spoken", started, time.time())
+        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"}, background=later)
     except Exception as error:  # quota, network
         logger.warning("Text to speech unavailable: %s", type(error).__name__)
+        observe.note("voice", sent, type(error).__name__, started, time.time(), flags=["voice_failed"])
         raise HTTPException(503, "The voice is not available right now.") from None
