@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import logging
 import time
@@ -29,6 +30,7 @@ APP_NAME = "ask_shravan"
 LIVE_MODEL_ENABLED = os.getenv("ENABLE_LIVE_MODEL", "false").lower() == "true"
 MAX_QUESTION_LENGTH = int(os.getenv("MAX_QUESTION_LENGTH", "500"))
 MAX_REQUESTS_PER_MINUTE = int(os.getenv("MAX_REQUESTS_PER_MINUTE", "8"))
+MODEL_TIMEOUT_SECONDS = float(os.getenv("MODEL_TIMEOUT_SECONDS", "12"))  # Gemini sometimes stalls; the host stops us at 30
 INPUT_RATE = float(os.getenv("MODEL_INPUT_USD_PER_MILLION", "0"))
 OUTPUT_RATE = float(os.getenv("MODEL_OUTPUT_USD_PER_MILLION", "0"))
 SEMANTIC_CACHE_ENABLED = os.getenv("SEMANTIC_CACHE_ENABLED", "true").lower() == "true"
@@ -121,12 +123,13 @@ async def live_adk_answer(question: str, audience: str, evidence: list[dict[str,
     final_text = ""
     calls: list[tuple[str, dict]] = []
     try:
-        async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
-            if event.usage_metadata:
-                reserved.used(event.usage_metadata.total_token_count)
-            calls += [(call.name, dict(call.args or {})) for call in event.get_function_calls()]
-            if event.is_final_response() and event.content and event.content.parts:
-                final_text = "".join(part.text or "" for part in event.content.parts)
+        async with asyncio.timeout(MODEL_TIMEOUT_SECONDS):
+            async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
+                if event.usage_metadata:
+                    reserved.used(event.usage_metadata.total_token_count)
+                calls += [(call.name, dict(call.args or {})) for call in event.get_function_calls()]
+                if event.is_final_response() and event.content and event.content.parts:
+                    final_text = "".join(part.text or "" for part in event.content.parts)
     finally:
         await run_in_threadpool(reserved.settle)
     decision = decide(calls, final_text)

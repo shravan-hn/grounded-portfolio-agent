@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -121,6 +123,24 @@ class OverBudgetTests(unittest.TestCase):
         self.assertIn("six seconds", known["answer"].lower())
         self.assertEqual(unknown["answer"], limits.BUDGET_MESSAGE)
         status.failed.assert_not_called()
+
+    def test_a_stalled_model_gives_the_backup_answer_and_its_tokens_back(self):
+        from app.graph import build_graph
+        from app.main import live_adk_answer
+
+        async def stall(*_, **__):
+            await asyncio.sleep(30)
+            yield
+
+        graph = build_graph(cache=semantic_cache, cache_enabled=False, live_enabled=True, live_answer=live_adk_answer)
+        started = time.monotonic()
+        with patch("app.main.agent_graph", graph), patch("app.main.MODEL_TIMEOUT_SECONDS", 0.2), \
+                patch("google.adk.runners.Runner.run_async", stall), patch("app.graph.live_status"):
+            reply = self.http.post("/v1/chat", json={"question": "How did Shravan improve API performance?"}).json()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(reply["telemetry"]["mode"], "Quota-safe fallback")
+        self.assertIn("six seconds", reply["answer"].lower())
+        limits.reserve(limits.visitor_id(request("testclient")), limits.VISITOR_TOKENS_PER_MINUTE).settle()  # nothing left held
 
     def ask_company(self, generate):
         with patch.dict(os.environ, {"ENABLE_LIVE_MODEL": "true"}), patch("app.ops.agent._generate", generate), patch("app.ops.agent.live_status"):
